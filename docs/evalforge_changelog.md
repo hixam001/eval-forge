@@ -20,4 +20,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Newest entries last. Items listed here are implemented and take precedence over older status lines above.
 - [done] Integrate: Implement SQL schema, triggers, views, stored procedures, RBAC, and repository (t_009027ae, 2026-12-20)
   - Files: db/sql/01_schema.sql, db/sql/02_triggers_procs_views.sql, db/sql/03_rbac.sql, db/sql/04_seed.sql, src/server/db/sql/errors.ts, src/server/db/sql/in-memory-sql-repository.ts, src/server/db/sql/index.ts, src/server/db/sql/postgres-sql-repository.ts, src/server/db/sql/types.ts, tests/sql/sql-repository.test.ts, tests/sql/sql-scripts.test.ts
+- [done] Bootstrap Node/TypeScript toolchain and shared polyglot contracts (t_0642da0b, 2026-12-20)
+  - Files: .env.example, .gitignore, eslint.config.js, package-lock.json, package.json, src/shared/api.ts, src/shared/domain.ts, src/shared/errors.ts, src/shared/index.ts, src/shared/repositories.ts, src/shared/roles.ts, src/shared/traces.ts, tests/contracts/dto-validation.test.ts, tests/contracts/errors.test.ts, tests/contracts/trace-mapper.test.ts, tsconfig.json, vitest.config.ts
   - Verified by the factory: checks passed and reviewed before merge
