@@ -38,7 +38,14 @@ describe('SQL DDL, Triggers, Views, Procedures, RBAC, and Seed Scripts', () => {
     expect(sql).toContain('trg_eval_runs_budget_guard');
     expect(sql).toContain('trg_workspaces_budget_audit');
     expect(sql).toContain('CREATE OR REPLACE VIEW v_users_public');
-    expect(sql).not.toMatch(/v_users_public[\s\S]*?password_hash[\s\S]*?FROM users/);
+    expect(sql).toMatch(/CREATE OR REPLACE VIEW v_users_public AS[\s\S]*?FROM users/);
+    expect(sql).not.toMatch(/CREATE OR REPLACE VIEW v_users_public AS[^;]*?password_hash[^;]*?FROM users/);
+    expect(sql).toMatch(
+      /CREATE OR REPLACE FUNCTION fn_log_workspace_budget_audit\(\)[\s\S]*?SECURITY DEFINER[\s\S]*?SET search_path = public, pg_temp[\s\S]*?AS \$\$/,
+    );
+    expect(sql).toMatch(
+      /CREATE OR REPLACE PROCEDURE sp_finalize_eval_run\([\s\S]*?SECURITY DEFINER[\s\S]*?SET search_path = public, pg_temp[\s\S]*?AS \$\$/,
+    );
     expect(sql).toContain('CREATE MATERIALIZED VIEW mv_suite_leaderboard');
     expect(sql).toContain('CREATE OR REPLACE PROCEDURE sp_finalize_eval_run');
     expect(sql).toContain('FOR UPDATE');

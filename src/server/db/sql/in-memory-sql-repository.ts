@@ -3,11 +3,9 @@ import {
   ConflictError,
   ForbiddenError,
   NotFoundError,
-  ValidationError,
 } from './errors.js';
 import type {
   BenchmarkSuite,
-  BenchmarkSuiteCategory,
   BudgetAuditLog,
   CreateBenchmarkSuiteInput,
   CreateModelInput,
@@ -25,14 +23,15 @@ import type {
   UserRole,
   Workspace,
 } from './types.js';
-
-const VALID_ROLES: ReadonlySet<UserRole> = new Set(['admin', 'evaluator', 'viewer']);
-const VALID_CATEGORIES: ReadonlySet<BenchmarkSuiteCategory> = new Set([
-  'coding',
-  'reasoning',
-  'rag',
-  'tool_use',
-]);
+import {
+  assertValidFinalizeEvalRunInput,
+  assertValidRole,
+  assertValidStartEvalRunInput,
+  normalizeCreateBenchmarkSuiteInput,
+  normalizeCreateModelInput,
+  normalizeCreateUserInput,
+  normalizeCreateWorkspaceInput,
+} from './validation.js';
 
 interface InMemoryStoreState {
   users: Map<number, User>;
@@ -96,9 +95,7 @@ export class InMemorySqlRepository implements SqlRepository {
   }
 
   public withRole(role: UserRole): SqlRepository {
-    if (!VALID_ROLES.has(role)) {
-      throw new ValidationError(`Invalid role: ${String(role)}`);
-    }
+    assertValidRole(role);
     return new InMemorySqlRepository({ actorRole: role, now: this.now }, this.state);
   }
 
@@ -135,21 +132,7 @@ export class InMemorySqlRepository implements SqlRepository {
   public async createUser(input: CreateUserInput): Promise<User> {
     this.assertCanMutate('createUser', ['admin']);
 
-    const username = input.username.trim();
-    const email = input.email.trim();
-
-    if (username.length === 0 || username.length > 50) {
-      throw new ValidationError('Username must be between 1 and 50 characters');
-    }
-    if (email.length === 0 || email.length > 100 || !email.includes('@')) {
-      throw new ValidationError('Valid email up to 100 characters is required');
-    }
-    if (input.passwordHash.length === 0 || input.passwordHash.length > 255) {
-      throw new ValidationError('passwordHash must be between 1 and 255 characters');
-    }
-    if (!VALID_ROLES.has(input.role)) {
-      throw new ValidationError(`Invalid user role: ${String(input.role)}`);
-    }
+    const { username, email } = normalizeCreateUserInput(input);
 
     for (const existing of this.state.users.values()) {
       if (existing.username === username) {
@@ -230,13 +213,7 @@ export class InMemorySqlRepository implements SqlRepository {
   public async createWorkspace(input: CreateWorkspaceInput): Promise<Workspace> {
     this.assertCanMutate('createWorkspace', ['admin', 'evaluator']);
 
-    const name = input.name.trim();
-    if (name.length === 0 || name.length > 80) {
-      throw new ValidationError('Workspace name must be between 1 and 80 characters');
-    }
-    if (!Number.isInteger(input.monthlyTokenBudget) || input.monthlyTokenBudget < 0) {
-      throw new ValidationError('monthlyTokenBudget must be a non-negative integer');
-    }
+    const { name } = normalizeCreateWorkspaceInput(input);
 
     const owner = this.state.users.get(input.ownerId);
     if (!owner) {
@@ -279,22 +256,7 @@ export class InMemorySqlRepository implements SqlRepository {
   public async createModel(input: CreateModelInput): Promise<Model> {
     this.assertCanMutate('createModel', ['admin']);
 
-    const name = input.name.trim();
-    const provider = input.provider.trim();
-    const quantization = input.quantization.trim();
-
-    if (name.length === 0 || name.length > 100) {
-      throw new ValidationError('Model name must be between 1 and 100 characters');
-    }
-    if (provider.length === 0 || provider.length > 50) {
-      throw new ValidationError('Model provider must be between 1 and 50 characters');
-    }
-    if (quantization.length === 0 || quantization.length > 20) {
-      throw new ValidationError('Model quantization must be between 1 and 20 characters');
-    }
-    if (!Number.isFinite(input.costPer1kTokens) || input.costPer1kTokens < 0) {
-      throw new ValidationError('costPer1kTokens must be a non-negative number');
-    }
+    const { name, provider, quantization } = normalizeCreateModelInput(input);
 
     for (const existing of this.state.models.values()) {
       if (existing.name === name) {
@@ -329,16 +291,7 @@ export class InMemorySqlRepository implements SqlRepository {
   public async createBenchmarkSuite(input: CreateBenchmarkSuiteInput): Promise<BenchmarkSuite> {
     this.assertCanMutate('createBenchmarkSuite', ['admin']);
 
-    const name = input.name.trim();
-    if (name.length === 0 || name.length > 100) {
-      throw new ValidationError('Benchmark suite name must be between 1 and 100 characters');
-    }
-    if (!VALID_CATEGORIES.has(input.category)) {
-      throw new ValidationError(`Invalid benchmark suite category: ${String(input.category)}`);
-    }
-    if (!Number.isInteger(input.taskCount) || input.taskCount <= 0) {
-      throw new ValidationError('taskCount must be an integer greater than 0');
-    }
+    const { name } = normalizeCreateBenchmarkSuiteInput(input);
 
     for (const existing of this.state.suites.values()) {
       if (existing.name === name) {
@@ -372,9 +325,7 @@ export class InMemorySqlRepository implements SqlRepository {
   public async startEvalRun(input: StartEvalRunInput): Promise<EvalRun> {
     this.assertCanMutate('startEvalRun', ['admin', 'evaluator']);
 
-    if (!Number.isInteger(input.estimatedTokens) || input.estimatedTokens < 0) {
-      throw new ValidationError('estimatedTokens must be a non-negative integer');
-    }
+    assertValidStartEvalRunInput(input);
 
     const workspace = this.state.workspaces.get(input.workspaceId);
     if (!workspace) {
@@ -442,15 +393,7 @@ export class InMemorySqlRepository implements SqlRepository {
   public async finalizeEvalRun(input: FinalizeEvalRunInput): Promise<FinalizeEvalRunResult> {
     this.assertCanMutate('finalizeEvalRun', ['admin', 'evaluator']);
 
-    if (!Number.isFinite(input.finalScore) || input.finalScore < 0 || input.finalScore > 1) {
-      throw new ValidationError('finalScore must be between 0 and 1');
-    }
-    if (!Number.isInteger(input.actualTokensUsed) || input.actualTokensUsed < 0) {
-      throw new ValidationError('actualTokensUsed must be a non-negative integer');
-    }
-    if (!Number.isInteger(input.avgLatencyMs) || input.avgLatencyMs < 0) {
-      throw new ValidationError('avgLatencyMs must be a non-negative integer');
-    }
+    assertValidFinalizeEvalRunInput(input);
 
     const existingRun = this.state.runs.get(input.runId);
     if (!existingRun) {
