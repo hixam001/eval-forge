@@ -86,9 +86,13 @@ CREATE TRIGGER trg_eval_runs_budget_guard
 -- 2. Automatic Budget Audit Log Trigger on Workspace Token Updates
 -- ----------------------------------------------------------------------------
 
+-- SECURITY DEFINER: evaluators hold only SELECT on budget_audit_log (audit rows
+-- must not be forged directly), so the trigger writes with the owner's rights.
 CREATE OR REPLACE FUNCTION fn_log_workspace_budget_audit()
 RETURNS TRIGGER
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_run_id_text TEXT;
@@ -208,6 +212,11 @@ CREATE OR REPLACE PROCEDURE sp_finalize_eval_run(
   INOUT p_remaining_budget   INTEGER DEFAULT NULL
 )
 LANGUAGE plpgsql
+-- SECURITY DEFINER: REFRESH MATERIALIZED VIEW requires ownership of
+-- mv_suite_leaderboard and evaluators hold only SELECT on it; EXECUTE on this
+-- procedure is granted explicitly in 03_rbac.sql (admin, evaluator only).
+SECURITY DEFINER
+SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_workspace_id         INTEGER;

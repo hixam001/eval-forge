@@ -27,6 +27,15 @@ import type {
   UserRole,
   Workspace,
 } from './types.js';
+import {
+  assertValidFinalizeEvalRunInput,
+  assertValidRole,
+  assertValidStartEvalRunInput,
+  normalizeCreateBenchmarkSuiteInput,
+  normalizeCreateModelInput,
+  normalizeCreateUserInput,
+  normalizeCreateWorkspaceInput,
+} from './validation.js';
 
 export interface PgQueryResult<TRow extends Record<string, unknown> = Record<string, unknown>> {
   rows: TRow[];
@@ -247,6 +256,7 @@ export class PostgresSqlRepository implements SqlRepository {
   }
 
   public withRole(role: UserRole): SqlRepository {
+    assertValidRole(role);
     return new PostgresSqlRepository(this.pool, {
       actorRole: role,
       enforcePgRole: this.enforcePgRole,
@@ -303,13 +313,14 @@ export class PostgresSqlRepository implements SqlRepository {
 
   public async createUser(input: CreateUserInput): Promise<User> {
     this.assertCanMutate('createUser', ['admin']);
+    const user = normalizeCreateUserInput(input);
 
     const rows = await this.runInTransaction(async (client) => {
       const res = await client.query(
         `INSERT INTO users (username, email, password_hash, role)
          VALUES ($1, $2, $3, $4)
          RETURNING user_id, username, email, password_hash, role, created_at`,
-        [input.username.trim(), input.email.trim(), input.passwordHash, input.role],
+        [user.username, user.email, user.passwordHash, user.role],
       );
       return res.rows;
     });
@@ -382,10 +393,7 @@ export class PostgresSqlRepository implements SqlRepository {
 
   public async createWorkspace(input: CreateWorkspaceInput): Promise<Workspace> {
     this.assertCanMutate('createWorkspace', ['admin', 'evaluator']);
-
-    if (!Number.isInteger(input.monthlyTokenBudget) || input.monthlyTokenBudget < 0) {
-      throw new ValidationError('monthlyTokenBudget must be a non-negative integer');
-    }
+    const workspace = normalizeCreateWorkspaceInput(input);
 
     return this.runInTransaction(async (client) => {
       const ownerRes = await client.query(
@@ -404,7 +412,7 @@ export class PostgresSqlRepository implements SqlRepository {
         `INSERT INTO workspaces (name, owner_id, monthly_token_budget, tokens_used)
          VALUES ($1, $2, $3, 0)
          RETURNING workspace_id, name, owner_id, monthly_token_budget, tokens_used, created_at`,
-        [input.name.trim(), input.ownerId, input.monthlyTokenBudget],
+        [workspace.name, workspace.ownerId, workspace.monthlyTokenBudget],
       );
       const row = res.rows[0];
       if (!row) {
@@ -440,18 +448,14 @@ export class PostgresSqlRepository implements SqlRepository {
 
   public async createModel(input: CreateModelInput): Promise<Model> {
     this.assertCanMutate('createModel', ['admin']);
+    const model = normalizeCreateModelInput(input);
 
     const rows = await this.runInTransaction(async (client) => {
       const res = await client.query(
         `INSERT INTO models (name, provider, quantization, cost_per_1k_tokens)
          VALUES ($1, $2, $3, $4)
          RETURNING model_id, name, provider, quantization, cost_per_1k_tokens`,
-        [
-          input.name.trim(),
-          input.provider.trim(),
-          input.quantization.trim(),
-          input.costPer1kTokens,
-        ],
+        [model.name, model.provider, model.quantization, model.costPer1kTokens],
       );
       return res.rows;
     });
@@ -487,17 +491,14 @@ export class PostgresSqlRepository implements SqlRepository {
 
   public async createBenchmarkSuite(input: CreateBenchmarkSuiteInput): Promise<BenchmarkSuite> {
     this.assertCanMutate('createBenchmarkSuite', ['admin']);
-
-    if (!Number.isInteger(input.taskCount) || input.taskCount <= 0) {
-      throw new ValidationError('taskCount must be an integer greater than 0');
-    }
+    const suite = normalizeCreateBenchmarkSuiteInput(input);
 
     const rows = await this.runInTransaction(async (client) => {
       const res = await client.query(
         `INSERT INTO benchmark_suites (name, category, task_count)
          VALUES ($1, $2, $3)
          RETURNING suite_id, name, category, task_count`,
-        [input.name.trim(), input.category, input.taskCount],
+        [suite.name, suite.category, suite.taskCount],
       );
       return res.rows;
     });
@@ -533,12 +534,25 @@ export class PostgresSqlRepository implements SqlRepository {
 
   public async startEvalRun(input: StartEvalRunInput): Promise<EvalRun> {
     this.assertCanMutate('startEvalRun', ['admin', 'evaluator']);
-
-    if (!Number.isInteger(input.estimatedTokens) || input.estimatedTokens < 0) {
-      throw new ValidationError('estimatedTokens must be a non-negative integer');
-    }
+    assertValidStartEvalRunInput(input);
 
     return this.runInTransaction(async (client) => {
+      // Explicit FK checks (same order/errors as InMemorySqlRepository) so a
+      // missing model/suite surfaces as 404 rather than a later budget 422.
+      const modelRes = await client.query(`SELECT 1 FROM models WHERE model_id = $1`, [
+        input.modelId,
+      ]);
+      if (!modelRes.rows[0]) {
+        throw new NotFoundError(`Model ${input.modelId} does not exist`);
+      }
+      const suiteRes = await client.query(
+        `SELECT 1 FROM benchmark_suites WHERE suite_id = $1`,
+        [input.suiteId],
+      );
+      if (!suiteRes.rows[0]) {
+        throw new NotFoundError(`Benchmark suite ${input.suiteId} does not exist`);
+      }
+
       const initiatorRes = await client.query(
         `SELECT user_id, role FROM v_users_public WHERE user_id = $1`,
         [input.initiatedBy],
@@ -606,16 +620,7 @@ export class PostgresSqlRepository implements SqlRepository {
 
   public async finalizeEvalRun(input: FinalizeEvalRunInput): Promise<FinalizeEvalRunResult> {
     this.assertCanMutate('finalizeEvalRun', ['admin', 'evaluator']);
-
-    if (!Number.isFinite(input.finalScore) || input.finalScore < 0 || input.finalScore > 1) {
-      throw new ValidationError('finalScore must be between 0 and 1');
-    }
-    if (!Number.isInteger(input.actualTokensUsed) || input.actualTokensUsed < 0) {
-      throw new ValidationError('actualTokensUsed must be a non-negative integer');
-    }
-    if (!Number.isInteger(input.avgLatencyMs) || input.avgLatencyMs < 0) {
-      throw new ValidationError('avgLatencyMs must be a non-negative integer');
-    }
+    assertValidFinalizeEvalRunInput(input);
 
     return this.runInTransaction(async (client) => {
       const res = await client.query(
