@@ -44,11 +44,37 @@ EVALFORGE_RUN_ID=101 mongosh "$MONGODB_URI" db/mongo/02_aggregations.mongosh.js
 
 ### 1.2 Start the API and UI
 ```bash
+npm install --no-save pg mongodb    # drivers, only needed when DATABASE_URL / MONGODB_URI are set
 npx --yes tsx src/server/index.ts   # API on $PORT (default 3000); refuses to start without JWT_SECRET
 npm run dev                         # UI on http://localhost:5173, proxies /api to http://localhost:3000
 #   point the UI at another API: API_PROXY_TARGET=http://localhost:3001 npm run dev
 ```
-The API currently serves from its in-memory store. The databases are exercised by the scripts in §2 and §2.1.
+
+The API uses PostgreSQL when `DATABASE_URL` is set and MongoDB when `MONGODB_URI` is set. Each falls back to an in-memory store when its variable is unset or empty. The first startup line names the backends and nothing else (no URLs, no passwords):
+
+```
+EvalForge storage: SQL backend=postgres, trace backend=mongodb
+```
+
+Ctrl+C (`SIGINT`) or `SIGTERM` closes the HTTP server and both database connections.
+
+Startup variables (see `.env.example`):
+
+| Variable | Effect |
+|---|---|
+| `EVALFORGE_ADMIN_USERNAME` / `EVALFORGE_ADMIN_EMAIL` / `EVALFORGE_ADMIN_PASSWORD` | If all three are set and no admin exists, creates that admin with a scrypt-hashed password. Does nothing once an admin exists and never logs the password. Setting only some of them stops startup with an error. |
+| `EVALFORGE_SEED_CATALOG=true` | Loads the 4 models and 4 benchmark suites named in `db/sql/04_seed.sql` into an empty catalog |
+
+Self-registration always creates `evaluator` accounts. Admins come only from this bootstrap or from SQL seed/ops tooling.
+
+```bash
+# No databases: in-memory API with an admin and the default catalog
+JWT_SECRET=$(openssl rand -hex 32) EVALFORGE_SEED_CATALOG=true \
+EVALFORGE_ADMIN_USERNAME=change_me_admin EVALFORGE_ADMIN_EMAIL=admin@example.invalid \
+EVALFORGE_ADMIN_PASSWORD='choose-a-strong-password' npx --yes tsx src/server/index.ts
+```
+
+Note: `04_seed.sql` inserts `admin_dev` with a placeholder hash that cannot log in, so after loading it the bootstrap is skipped. To get a usable admin on PostgreSQL, apply 01-03 only, then start the API with the admin variables and `EVALFORGE_SEED_CATALOG=true`.
 
 ## 2. CS304 Manual Demo Checklist
 
@@ -115,3 +141,6 @@ npx vitest run --config vite.config.ts tests/demo   # runner in mock mode + rubr
 | Verifier: `Live mode requires the optional "pg" driver` | `npm install --no-save pg mongodb` |
 | Verifier: `--mode=live requires DATABASE_URL` | `set -a && . ./.env && set +a`, or use `--mode=mock` |
 | API exits with a JWT secret error | Set `JWT_SECRET` in `.env` and re-export it |
+| API exits: `PostgreSQL driver "pg" is not installed` / cannot find `mongodb` | `npm install --no-save pg mongodb`, or unset `DATABASE_URL` / `MONGODB_URI` to use the in-memory stores |
+| API exits: `First-admin bootstrap is partially configured` | Set all three `EVALFORGE_ADMIN_*` variables, or none |
+| Log says `First-admin bootstrap skipped: an admin user already exists` | Expected after the first start, or when `04_seed.sql` was loaded (its `admin_dev` hash is a placeholder) |
