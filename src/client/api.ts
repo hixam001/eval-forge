@@ -14,10 +14,12 @@ import type {
 import type {
   BenchmarkSuite,
   BenchmarkSuiteCategory,
+  EvalRun,
   EvalRunStatus,
   Model,
   PublicUser,
 } from '../shared/domain.js';
+import type { Trace } from '../shared/traces.js';
 
 export const AUTH_TOKEN_STORAGE_KEY = 'evalforge.auth.token';
 
@@ -131,6 +133,57 @@ export interface SuiteInput {
 }
 
 export type UpdateSuiteInput = Partial<SuiteInput>;
+
+export interface RunTracesResponse {
+  runId: number;
+  traces: Trace[];
+}
+
+export interface WorkspaceRunsResponse {
+  workspaceId: number;
+  runs: EvalRun[];
+}
+
+export interface LatencyBucket {
+  /** Lower bound (ms) of the $bucket, or the overflow label such as "2500+". */
+  bucket: number | string;
+  count: number;
+}
+
+export interface ToolFailureAnalyticsResponse extends ToolFailuresResponse {
+  latencyBuckets?: LatencyBucket[];
+}
+
+export interface BudgetExceededDetails {
+  workspaceId?: number;
+  tokensUsed?: number;
+  requestedTokens?: number;
+  monthlyTokenBudget?: number;
+}
+
+/** Extracts the SQL budget trigger payload from a 422 error, if present. */
+export function getBudgetExceededDetails(err: unknown): BudgetExceededDetails | null {
+  if (!(err instanceof ApiClientError) || err.status !== 422) {
+    return null;
+  }
+  const details = err.details;
+  if (typeof details !== 'object' || details === null) {
+    return {};
+  }
+  const raw = details as Record<string, unknown>;
+  const pick = (key: string): number | undefined =>
+    typeof raw[key] === 'number' ? (raw[key] as number) : undefined;
+  const result: BudgetExceededDetails = {};
+  const workspaceId = pick('workspaceId');
+  const tokensUsed = pick('tokensUsed');
+  const requestedTokens = pick('requestedTokens');
+  const monthlyTokenBudget = pick('monthlyTokenBudget');
+  if (workspaceId !== undefined) result.workspaceId = workspaceId;
+  if (tokensUsed !== undefined) result.tokensUsed = tokensUsed;
+  if (requestedTokens !== undefined) result.requestedTokens = requestedTokens;
+  if (monthlyTokenBudget !== undefined) result.monthlyTokenBudget = monthlyTokenBudget;
+  return result;
+}
 
 export function computeRemainingBudget(
   workspace: Pick<WorkspaceSummary, 'monthlyTokenBudget' | 'tokensUsed'>,
@@ -433,9 +486,23 @@ export class EvalForgeApiClient {
     });
   }
 
-  public async getToolFailures(runId: number): Promise<ToolFailuresResponse> {
+  public async getRun(runId: number): Promise<EvalRun> {
+    return this.request<EvalRun>(`/runs/${runId}`, { method: 'GET' });
+  }
+
+  public async listRunTraces(runId: number): Promise<RunTracesResponse> {
+    return this.request<RunTracesResponse>(`/runs/${runId}/traces`, { method: 'GET' });
+  }
+
+  public async listWorkspaceRuns(workspaceId: number): Promise<WorkspaceRunsResponse> {
+    return this.request<WorkspaceRunsResponse>(`/workspaces/${workspaceId}/runs`, {
+      method: 'GET',
+    });
+  }
+
+  public async getToolFailures(runId: number): Promise<ToolFailureAnalyticsResponse> {
     const params = new URLSearchParams({ runId: String(runId) });
-    return this.request<ToolFailuresResponse>(
+    return this.request<ToolFailureAnalyticsResponse>(
       `/analytics/tool-failures?${params.toString()}`,
       { method: 'GET' },
     );
