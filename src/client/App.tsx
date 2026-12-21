@@ -11,12 +11,10 @@ import type { AuthSession } from './auth.js';
 import { AppLayout, RequireAuth } from './components/AppLayout.js';
 import { AuthPage } from './pages/AuthPage.js';
 import { ModelsPage } from './pages/ModelsPage.js';
-import {
-  AnalyticsPage,
-  LeaderboardsPage,
-  NewRunPage,
-  RunTraceDetailPage,
-} from './pages/NavigationPlaceholders.js';
+import { AnalyticsPage } from './pages/AnalyticsPage.js';
+import { LeaderboardsPage } from './pages/LeaderboardsPage.js';
+import { NewRunPage } from './pages/NewRunPage.js';
+import { RunTraceDetailPage } from './pages/RunTraceDetailPage.js';
 import { SuitesPage } from './pages/SuitesPage.js';
 import { WorkspaceDetailPage } from './pages/WorkspaceDetailPage.js';
 import { WorkspacesPage } from './pages/WorkspacesPage.js';

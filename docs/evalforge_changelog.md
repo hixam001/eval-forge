@@ -35,3 +35,6 @@ Newest entries last. Items listed here are implemented and take precedence over 
 - [done] Build React web UI shell, authentication, workspaces, and model/suite catalogs (t_d99544cb, 2026-12-21)
   - Files: index.html, package-lock.json, package.json, src/client/App.tsx, src/client/api.ts, src/client/auth.tsx, src/client/components/AppLayout.tsx, src/client/components/WorkspaceWidgets.tsx, src/client/index.tsx, src/client/main.tsx, src/client/pages/AuthPage.tsx, src/client/pages/ModelsPage.tsx, src/client/pages/NavigationPlaceholders.tsx, src/client/pages/SuitesPage.tsx, src/client/pages/WorkspaceDetailPage.tsx, src/client/pages/WorkspacesPage.tsx, src/client/styles.css, src/client/tsconfig.json, tests/client/workspaces-registry.test.tsx, vite.config.ts
   - Verified by the factory: checks passed and reviewed before merge
+- [done] Build React web UI for run execution, step trace viewer, leaderboards, and analytics (t_2d6f40eb, 2026-12-21)
+  - Files: src/client/App.tsx, src/client/api.ts, src/client/pages/AnalyticsPage.tsx, src/client/pages/LeaderboardsPage.tsx, src/client/pages/NavigationPlaceholders.tsx, src/client/pages/NewRunPage.tsx, src/client/pages/RunTraceDetailPage.tsx, src/client/styles.css, tests/client/runs-analytics.test.tsx
+  - Verified by the factory: checks passed and reviewed before merge

@@ -411,6 +411,21 @@ a:hover {
   color: #b91c1c;
 }
 
+.ef-tool-ok {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.ef-tool-error {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.ef-tool-timeout {
+  background: #fef3c7;
+  color: #b45309;
+}
+
 .ef-muted {
   color: #64748b;
   font-size: 0.9rem;
