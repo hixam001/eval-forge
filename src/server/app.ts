@@ -34,6 +34,9 @@ import {
 import {
   createPostgresSqlRepository,
   InMemorySqlRepository,
+  mapPgError,
+  PostgresSqlRepository,
+  type PgPoolLike,
   type SqlRepository,
 } from './db/sql/index.js';
 import { createAuthenticate } from './middleware/authenticate.js';
@@ -569,8 +572,79 @@ export class InMemoryApiStore implements ApiStore {
 
 // --- Adapter bridging SqlRepository (PostgreSQL / InMemorySqlRepository) to ApiStore ---
 
-export function createSqlApiStore(sqlRepository: SqlRepository): ApiStore {
+export interface SqlApiStoreOptions {
+  pgPool?: PgPoolLike;
+}
+
+function isPgPoolLike(value: unknown): value is PgPoolLike {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const candidate = value as Partial<PgPoolLike>;
+  return typeof candidate.query === 'function' && typeof candidate.connect === 'function';
+}
+
+function resolvePgPool(
+  sqlRepository: SqlRepository,
+  pgPoolOrOptions?: PgPoolLike | SqlApiStoreOptions,
+): PgPoolLike | null {
+  if (pgPoolOrOptions !== undefined) {
+    if (isPgPoolLike(pgPoolOrOptions)) {
+      return pgPoolOrOptions;
+    }
+    if (pgPoolOrOptions.pgPool !== undefined) {
+      return pgPoolOrOptions.pgPool;
+    }
+  }
+  if (sqlRepository instanceof PostgresSqlRepository) {
+    const candidate: unknown = Reflect.get(sqlRepository, 'pool');
+    if (isPgPoolLike(candidate)) {
+      return candidate;
+    }
+  }
+  const fallbackCandidate: unknown = Reflect.get(sqlRepository, 'pool');
+  if (isPgPoolLike(fallbackCandidate)) {
+    return fallbackCandidate;
+  }
+  return null;
+}
+
+function toPgNumber(value: unknown): number {
+  return typeof value === 'number' ? value : Number(value);
+}
+
+function toPgNullableNumber(value: unknown): number | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return toPgNumber(value);
+}
+
+function toPgIsoString(value: unknown): string {
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+function mapPgEvalRunRow(row: Record<string, unknown>): EvalRun {
+  return {
+    runId: toPgNumber(row['run_id']),
+    workspaceId: toPgNumber(row['workspace_id']),
+    modelId: toPgNumber(row['model_id']),
+    suiteId: toPgNumber(row['suite_id']),
+    initiatedBy: toPgNumber(row['initiated_by']),
+    status: String(row['status']) as EvalRunStatus,
+    finalScore: toPgNullableNumber(row['final_score']),
+    tokensConsumed: toPgNumber(row['tokens_consumed']),
+    avgLatencyMs: toPgNullableNumber(row['avg_latency_ms']),
+    createdAt: toPgIsoString(row['created_at']),
+  };
+}
+
+export function createSqlApiStore(
+  sqlRepository: SqlRepository,
+  pgPoolOrOptions?: PgPoolLike | SqlApiStoreOptions,
+): ApiStore {
   const adminRepo = sqlRepository.withRole('admin');
+  const pgPool = resolvePgPool(sqlRepository, pgPoolOrOptions);
   const knownRunIds = new Set<number>();
 
   return {
@@ -635,6 +709,33 @@ export function createSqlApiStore(sqlRepository: SqlRepository): ApiStore {
       return run;
     },
     listEvalRunsByWorkspace: async (workspaceId, filter) => {
+      if (pgPool) {
+        const hasStatus = filter?.status !== undefined;
+        const sql = hasStatus
+          ? `SELECT run_id, workspace_id, model_id, suite_id, initiated_by, status, final_score, tokens_consumed, avg_latency_ms, created_at
+             FROM eval_runs
+             WHERE workspace_id = $1 AND status = $2
+             ORDER BY run_id ASC`
+          : `SELECT run_id, workspace_id, model_id, suite_id, initiated_by, status, final_score, tokens_consumed, avg_latency_ms, created_at
+             FROM eval_runs
+             WHERE workspace_id = $1
+             ORDER BY run_id ASC`;
+        const values = hasStatus ? [workspaceId, filter.status] : [workspaceId];
+        try {
+          const result = await pgPool.query(sql, values);
+          return result.rows
+            .map(mapPgEvalRunRow)
+            .filter(
+              (run) =>
+                run.workspaceId === workspaceId &&
+                (filter?.status === undefined || run.status === filter.status),
+            )
+            .sort((a, b) => a.runId - b.runId);
+        } catch (err: unknown) {
+          throw mapPgError(err);
+        }
+      }
+
       if (sqlRepository instanceof InMemorySqlRepository) {
         let probeId = 1;
         while (true) {
@@ -665,6 +766,13 @@ export function createSqlApiStore(sqlRepository: SqlRepository): ApiStore {
   };
 }
 
+export interface ConnectPolyglotOptions {
+  createPostgresRepository?: (connectionString: string) => Promise<PostgresSqlRepository>;
+  createMongoRepository?: (
+    uri: string,
+  ) => Promise<{ repository: TraceRepository; close: () => Promise<void> }>;
+}
+
 /**
  * Resolves polyglot SQL + MongoDB repositories from environment variables
  * (`DATABASE_URL` and `MONGODB_URI`), falling back to deterministic in-memory
@@ -672,6 +780,7 @@ export function createSqlApiStore(sqlRepository: SqlRepository): ApiStore {
  */
 export async function connectPolyglotRepositories(
   env: NodeJS.ProcessEnv = process.env,
+  options: ConnectPolyglotOptions = {},
 ): Promise<{
   store: ApiStore;
   traceRepository: TraceRepository;
@@ -679,26 +788,48 @@ export async function connectPolyglotRepositories(
 }> {
   const closers: Array<() => Promise<void>> = [];
 
-  const store: ApiStore = env.DATABASE_URL
-    ? createSqlApiStore(await createPostgresSqlRepository(env.DATABASE_URL))
-    : new InMemoryApiStore();
+  try {
+    let store: ApiStore;
+    if (env.DATABASE_URL) {
+      const createPgRepo = options.createPostgresRepository ?? createPostgresSqlRepository;
+      const pgRepository = await createPgRepo(env.DATABASE_URL);
+      const pgPool = resolvePgPool(pgRepository);
+      if (pgPool && typeof pgPool.end === 'function') {
+        closers.push(async () => {
+          await pgPool.end?.();
+        });
+      }
+      store = createSqlApiStore(pgRepository, pgPool ?? undefined);
+    } else {
+      store = new InMemoryApiStore();
+    }
 
-  let traceRepository: TraceRepository;
-  if (env.MONGODB_URI) {
-    const mongoConn = await createMongoTraceRepositoryFromUri(env.MONGODB_URI);
-    traceRepository = mongoConn.repository;
-    closers.push(mongoConn.close);
-  } else {
-    traceRepository = new InMemoryTraceRepository();
+    let traceRepository: TraceRepository;
+    if (env.MONGODB_URI) {
+      const createMongoRepo = options.createMongoRepository ?? createMongoTraceRepositoryFromUri;
+      const mongoConn = await createMongoRepo(env.MONGODB_URI);
+      traceRepository = mongoConn.repository;
+      closers.push(mongoConn.close);
+    } else {
+      traceRepository = new InMemoryTraceRepository();
+    }
+
+    let closed = false;
+    return {
+      store,
+      traceRepository,
+      close: async () => {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        await Promise.all(closers.map((fn) => fn()));
+      },
+    };
+  } catch (err: unknown) {
+    await Promise.allSettled(closers.map((fn) => fn()));
+    throw err;
   }
-
-  return {
-    store,
-    traceRepository,
-    close: async () => {
-      await Promise.all(closers.map((fn) => fn()));
-    },
-  };
 }
 
 function stripUndefined<T extends object>(obj: T): Partial<T> {
@@ -722,6 +853,7 @@ function assertSuiteChecks(s: SuiteRecordInput): void {
 export interface CreateAppOptions {
   store?: ApiStore;
   sqlRepository?: SqlRepository;
+  pgPool?: PgPoolLike;
   traceRepository?: TraceRepository;
   /** Signing secret; production reads JWT_SECRET, tests pass a mock secret. */
   jwtSecret: string;
@@ -733,7 +865,9 @@ export function createApp(options: CreateAppOptions): Express {
   assertValidJwtSecret(options.jwtSecret);
   const store =
     options.store ??
-    (options.sqlRepository ? createSqlApiStore(options.sqlRepository) : new InMemoryApiStore());
+    (options.sqlRepository
+      ? createSqlApiStore(options.sqlRepository, options.pgPool)
+      : new InMemoryApiStore());
   const traceRepository = options.traceRepository ?? new InMemoryTraceRepository();
   const { jwtSecret } = options;
 

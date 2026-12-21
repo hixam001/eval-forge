@@ -1,13 +1,23 @@
 import request from 'supertest';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Express } from 'express';
-import { createApp, InMemoryApiStore } from '../../src/server/app.js';
+import {
+  connectPolyglotRepositories,
+  createApp,
+  InMemoryApiStore,
+} from '../../src/server/app.js';
 import { hashPassword } from '../../src/server/auth/password.js';
 import {
   InMemoryTraceRepository,
   MongoRepositoryError,
 } from '../../src/server/db/mongo/index.js';
-import { InMemorySqlRepository } from '../../src/server/db/sql/index.js';
+import {
+  InMemorySqlRepository,
+  PostgresSqlRepository,
+  type PgClientLike,
+  type PgPoolLike,
+  type PgQueryResult,
+} from '../../src/server/db/sql/index.js';
 import {
   AppendTraceResponseSchema,
   FinalizeRunResponseSchema,
@@ -429,6 +439,324 @@ describe('polyglot evaluation run lifecycle (SQL + MongoDB)', () => {
       .set(bearer(polyEval.token));
     expect(runsList.status).toBe(200);
     expect(runsList.body.runs).toHaveLength(1);
+  });
+
+  it('returns pre-existing running, failed, and zero-token SQL runs via PostgresSqlRepository without budget_audit_log rows', async () => {
+    const password = 'correct-horse-battery';
+    const passwordHash = await hashPassword(password);
+    const executedQueries: Array<{ sql: string; values: readonly unknown[] | undefined }> = [];
+
+    const seededUsers = [
+      {
+        user_id: 2,
+        username: 'eval_runner',
+        email: 'evaluator@evalforge.local',
+        password_hash: passwordHash,
+        role: 'evaluator',
+        created_at: new Date('2026-12-20T10:00:00.000Z'),
+      },
+    ];
+
+    const seededWorkspaces = [
+      {
+        workspace_id: 2,
+        name: 'Agent Tooling Sandbox',
+        owner_id: 2,
+        monthly_token_budget: 250000,
+        tokens_used: 0,
+        created_at: new Date('2026-12-20T10:05:00.000Z'),
+      },
+    ];
+
+    // Pre-existing / post-restart runs in PostgreSQL with zero budget_audit_log rows:
+    // - run 104: seeded running run (mirrors db/sql/04_seed.sql)
+    // - run 105: failed run
+    // - run 106: 0-token completed run (numeric final_score returned as string by pg)
+    // - run 101: running run in another workspace (workspace_id = 1)
+    const seededEvalRuns = [
+      {
+        run_id: 105,
+        workspace_id: 2,
+        model_id: 2,
+        suite_id: 2,
+        initiated_by: 2,
+        status: 'failed',
+        final_score: null,
+        tokens_consumed: 0,
+        avg_latency_ms: null,
+        created_at: new Date('2026-12-20T11:10:00.000Z'),
+      },
+      {
+        run_id: 101,
+        workspace_id: 1,
+        model_id: 1,
+        suite_id: 2,
+        initiated_by: 1,
+        status: 'running',
+        final_score: null,
+        tokens_consumed: 0,
+        avg_latency_ms: null,
+        created_at: new Date('2026-12-20T11:00:00.000Z'),
+      },
+      {
+        run_id: 104,
+        workspace_id: 2,
+        model_id: 1,
+        suite_id: 1,
+        initiated_by: 2,
+        status: 'running',
+        final_score: null,
+        tokens_consumed: 0,
+        avg_latency_ms: null,
+        created_at: new Date('2026-12-20T11:05:00.000Z'),
+      },
+      {
+        run_id: 106,
+        workspace_id: 2,
+        model_id: 1,
+        suite_id: 1,
+        initiated_by: 2,
+        status: 'completed',
+        final_score: '0.7500',
+        tokens_consumed: 0,
+        avg_latency_ms: 185,
+        created_at: new Date('2026-12-20T11:15:00.000Z'),
+      },
+    ];
+
+    const mockClient: PgClientLike = {
+      async query<TRow extends Record<string, unknown> = Record<string, unknown>>(): Promise<
+        PgQueryResult<TRow>
+      > {
+        return { rows: [], rowCount: 0 };
+      },
+      release() {
+        // noop
+      },
+    };
+
+    const mockPool: PgPoolLike = {
+      async query<TRow extends Record<string, unknown> = Record<string, unknown>>(
+        text: string,
+        values?: readonly unknown[],
+      ): Promise<PgQueryResult<TRow>> {
+        const normalized = text.replace(/\s+/g, ' ').trim();
+        executedQueries.push({ sql: normalized, values });
+
+        if (normalized.includes('FROM users WHERE username = $1')) {
+          const rows = seededUsers.filter((u) => u.username === values?.[0]);
+          return { rows: rows as unknown as TRow[], rowCount: rows.length };
+        }
+        if (normalized.includes('FROM users WHERE user_id = $1')) {
+          const rows = seededUsers.filter((u) => u.user_id === values?.[0]);
+          return { rows: rows as unknown as TRow[], rowCount: rows.length };
+        }
+        if (normalized.includes('FROM workspaces WHERE workspace_id = $1')) {
+          const rows = seededWorkspaces.filter((w) => w.workspace_id === values?.[0]);
+          return { rows: rows as unknown as TRow[], rowCount: rows.length };
+        }
+        if (normalized.includes('FROM eval_runs WHERE workspace_id = $1 AND status = $2')) {
+          const rows = seededEvalRuns
+            .filter((r) => r.workspace_id === values?.[0] && r.status === values?.[1])
+            .sort((a, b) => a.run_id - b.run_id);
+          return { rows: rows as unknown as TRow[], rowCount: rows.length };
+        }
+        if (normalized.includes('FROM eval_runs WHERE workspace_id = $1')) {
+          const rows = seededEvalRuns
+            .filter((r) => r.workspace_id === values?.[0])
+            .sort((a, b) => a.run_id - b.run_id);
+          return { rows: rows as unknown as TRow[], rowCount: rows.length };
+        }
+        if (normalized.includes('FROM eval_runs WHERE run_id = $1')) {
+          const rows = seededEvalRuns.filter((r) => r.run_id === values?.[0]);
+          return { rows: rows as unknown as TRow[], rowCount: rows.length };
+        }
+        if (normalized.includes('FROM budget_audit_log')) {
+          return { rows: [], rowCount: 0 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      async connect() {
+        return mockClient;
+      },
+    };
+
+    const pgApp = createApp({
+      sqlRepository: new PostgresSqlRepository(mockPool),
+      traceRepository: new InMemoryTraceRepository(),
+      jwtSecret: TEST_JWT_SECRET,
+    });
+
+    const loginRes = await request(pgApp)
+      .post(`${API}/auth/login`)
+      .send({ username: 'eval_runner', password });
+    expect(loginRes.status).toBe(200);
+    const evalToken = loginRes.body.token as string;
+
+    // Unfiltered list returns pre-existing running (104), failed (105), and 0-token completed (106) runs
+    const allRunsRes = await request(pgApp)
+      .get(`${API}/workspaces/2/runs`)
+      .set(bearer(evalToken));
+    expect(allRunsRes.status).toBe(200);
+    expect(allRunsRes.body.workspaceId).toBe(2);
+    expect(allRunsRes.body.runs).toEqual([
+      {
+        runId: 104,
+        workspaceId: 2,
+        modelId: 1,
+        suiteId: 1,
+        initiatedBy: 2,
+        status: 'running',
+        finalScore: null,
+        tokensConsumed: 0,
+        avgLatencyMs: null,
+        createdAt: '2026-12-20T11:05:00.000Z',
+      },
+      {
+        runId: 105,
+        workspaceId: 2,
+        modelId: 2,
+        suiteId: 2,
+        initiatedBy: 2,
+        status: 'failed',
+        finalScore: null,
+        tokensConsumed: 0,
+        avgLatencyMs: null,
+        createdAt: '2026-12-20T11:10:00.000Z',
+      },
+      {
+        runId: 106,
+        workspaceId: 2,
+        modelId: 1,
+        suiteId: 1,
+        initiatedBy: 2,
+        status: 'completed',
+        finalScore: 0.75,
+        tokensConsumed: 0,
+        avgLatencyMs: 185,
+        createdAt: '2026-12-20T11:15:00.000Z',
+      },
+    ]);
+
+    // Status-filtered queries hit eval_runs directly with (workspace_id, status)
+    const runningOnlyRes = await request(pgApp)
+      .get(`${API}/workspaces/2/runs?status=running`)
+      .set(bearer(evalToken));
+    expect(runningOnlyRes.status).toBe(200);
+    expect(runningOnlyRes.body.runs.map((r: { runId: number }) => r.runId)).toEqual([104]);
+
+    const failedOnlyRes = await request(pgApp)
+      .get(`${API}/workspaces/2/runs?status=failed`)
+      .set(bearer(evalToken));
+    expect(failedOnlyRes.status).toBe(200);
+    expect(failedOnlyRes.body.runs.map((r: { runId: number }) => r.runId)).toEqual([105]);
+
+    expect(
+      executedQueries.some(
+        (q) =>
+          q.sql.includes('FROM eval_runs WHERE workspace_id = $1') &&
+          !q.sql.includes('AND status = $2') &&
+          q.values?.[0] === 2,
+      ),
+    ).toBe(true);
+    expect(
+      executedQueries.some(
+        (q) =>
+          q.sql.includes('FROM eval_runs WHERE workspace_id = $1 AND status = $2') &&
+          q.values?.[0] === 2 &&
+          q.values?.[1] === 'running',
+      ),
+    ).toBe(true);
+    expect(
+      executedQueries.some(
+        (q) =>
+          q.sql.includes('FROM eval_runs WHERE workspace_id = $1 AND status = $2') &&
+          q.values?.[0] === 2 &&
+          q.values?.[1] === 'failed',
+      ),
+    ).toBe(true);
+    expect(executedQueries.some((q) => q.sql.includes('budget_audit_log'))).toBe(false);
+  });
+
+  it('closes the PostgreSQL PgPoolLike and MongoDB connection in connectPolyglotRepositories.close()', async () => {
+    let pgEndCalls = 0;
+    let mongoCloseCalls = 0;
+
+    const mockPool: PgPoolLike = {
+      async query<TRow extends Record<string, unknown> = Record<string, unknown>>(): Promise<
+        PgQueryResult<TRow>
+      > {
+        return { rows: [], rowCount: 0 };
+      },
+      async connect() {
+        return {
+          query: async <TRow extends Record<string, unknown> = Record<string, unknown>>() => ({
+            rows: [] as TRow[],
+            rowCount: 0,
+          }),
+          release: () => undefined,
+        };
+      },
+      async end(this: PgPoolLike) {
+        expect(this).toBe(mockPool);
+        pgEndCalls += 1;
+      },
+    };
+
+    const conn = await connectPolyglotRepositories(
+      {
+        DATABASE_URL: 'postgres://evalforge:test@127.0.0.1:5432/evalforge',
+        MONGODB_URI: 'mongodb://127.0.0.1:27017/evalforge',
+      },
+      {
+        createPostgresRepository: async () => new PostgresSqlRepository(mockPool),
+        createMongoRepository: async () => ({
+          repository: new InMemoryTraceRepository(),
+          close: async () => {
+            mongoCloseCalls += 1;
+          },
+        }),
+      },
+    );
+
+    expect(await conn.store.listEvalRunsByWorkspace(1)).toEqual([]);
+    expect(pgEndCalls).toBe(0);
+    expect(mongoCloseCalls).toBe(0);
+
+    await conn.close();
+    expect(pgEndCalls).toBe(1);
+    expect(mongoCloseCalls).toBe(1);
+
+    // Calling close() again is idempotent
+    await conn.close();
+    expect(pgEndCalls).toBe(1);
+    expect(mongoCloseCalls).toBe(1);
+
+    // Also closes PostgreSQL pool if MongoDB startup fails midway
+    let leakedPoolEndCalls = 0;
+    const poolBeforeFailedMongo: PgPoolLike = {
+      query: mockPool.query,
+      connect: mockPool.connect,
+      async end() {
+        leakedPoolEndCalls += 1;
+      },
+    };
+
+    await expect(
+      connectPolyglotRepositories(
+        {
+          DATABASE_URL: 'postgres://evalforge:test@127.0.0.1:5432/evalforge',
+          MONGODB_URI: 'mongodb://127.0.0.1:27017/evalforge',
+        },
+        {
+          createPostgresRepository: async () => new PostgresSqlRepository(poolBeforeFailedMongo),
+          createMongoRepository: async () => {
+            throw new Error('Mongo startup failed');
+          },
+        },
+      ),
+    ).rejects.toThrow('Mongo startup failed');
+    expect(leakedPoolEndCalls).toBe(1);
   });
 });
 
