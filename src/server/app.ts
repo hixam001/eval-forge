@@ -1,21 +1,49 @@
 import express from 'express';
 import type { Express } from 'express';
-import { API_V1_BASE_PATH } from '../shared/api.js';
+import { API_V1_BASE_PATH, type LeaderboardEntry } from '../shared/api.js';
 import type {
   BenchmarkSuite,
   BenchmarkSuiteCategory,
+  BudgetAuditLog,
+  EvalRun,
+  EvalRunStatus,
   Model,
   User,
   Workspace,
 } from '../shared/domain.js';
-import { ConflictError, NotFoundError, ValidationError } from '../shared/errors.js';
+import {
+  BudgetExceededError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  UnprocessableEntityError,
+  ValidationError,
+} from '../shared/errors.js';
+import type {
+  FinalizeEvalRunInput,
+  FinalizeEvalRunResult,
+  StartEvalRunInput,
+} from '../shared/repositories.js';
 import type { UserRole } from '../shared/roles.js';
 import { assertValidJwtSecret } from './auth/jwt.js';
+import {
+  createMongoTraceRepositoryFromUri,
+  InMemoryTraceRepository,
+  type TraceRepository,
+} from './db/mongo/index.js';
+import {
+  createPostgresSqlRepository,
+  InMemorySqlRepository,
+  type SqlRepository,
+} from './db/sql/index.js';
 import { createAuthenticate } from './middleware/authenticate.js';
 import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
 import { enforceViewerReadOnly } from './middleware/rbac.js';
+import { createAnalyticsRouter } from './routes/analytics.js';
 import { createAuthRouter } from './routes/auth.js';
+import { createLeaderboardsRouter } from './routes/leaderboards.js';
 import { createModelsRouter } from './routes/models.js';
+import { createRunsRouter } from './routes/runs.js';
 import { createSuitesRouter } from './routes/suites.js';
 import { createWorkspacesRouter } from './routes/workspaces.js';
 
@@ -54,10 +82,10 @@ export interface EvalRunReferenceInput {
 }
 
 /**
- * Persistence port for the auth, workspace and registry routes. Implementations
- * must enforce the same constraints as db/sql/01_schema.sql: UNIQUE names,
- * CHECK (task_count > 0), CHECK (cost_per_1k_tokens >= 0) and foreign keys
- * (eval_runs -> workspaces/models/benchmark_suites/users, workspaces -> users).
+ * Persistence port for the auth, workspace, registry, run lifecycle, audit and
+ * leaderboard routes. Implementations enforce the same constraints, triggers
+ * and stored-procedure semantics as db/sql/01_schema.sql and
+ * db/sql/02_triggers_procs_views.sql.
  */
 export interface ApiStore {
   createUser(input: CreateUserRecord): Promise<User>;
@@ -83,6 +111,22 @@ export interface ApiStore {
 
   /** Insert an eval_runs row reference (FK-checked). */
   createEvalRunReference(input: EvalRunReferenceInput): Promise<{ runId: number }>;
+
+  // Eval Runs, Budget Enforcement, Audit Log & Leaderboards
+  startEvalRun(input: StartEvalRunInput): Promise<EvalRun>;
+  findEvalRunById(runId: number): Promise<EvalRun | null>;
+  listEvalRunsByWorkspace(
+    workspaceId: number,
+    filter?: { status?: EvalRunStatus },
+  ): Promise<EvalRun[]>;
+  finalizeEvalRun(input: FinalizeEvalRunInput): Promise<FinalizeEvalRunResult>;
+  markEvalRunFailed(runId: number): Promise<EvalRun>;
+  listBudgetAuditLogs(workspaceId: number): Promise<BudgetAuditLog[]>;
+  getSuiteLeaderboard(suiteId: number): Promise<LeaderboardEntry[]>;
+}
+
+function roundScore(value: number): number {
+  return Math.round(value * 10000) / 10000;
 }
 
 // --- In-memory implementation (tests & local dev without PostgreSQL) ---
@@ -92,10 +136,32 @@ export class InMemoryApiStore implements ApiStore {
   private readonly workspaces = new Map<number, Workspace>();
   private readonly models = new Map<number, Model>();
   private readonly suites = new Map<number, BenchmarkSuite>();
-  private readonly runs = new Map<number, EvalRunReferenceInput>();
-  private nextIds = { user: 1, workspace: 1, model: 1, suite: 1, run: 1 };
+  private readonly runs = new Map<number, EvalRun>();
+  private readonly auditLogs: BudgetAuditLog[] = [];
+  private readonly workspaceLocks = new Map<number, Promise<void>>();
+  private nextIds = { user: 1, workspace: 1, model: 1, suite: 1, run: 1, audit: 1 };
 
   constructor(private readonly now: () => Date = () => new Date()) {}
+
+  private async withWorkspaceLock<T>(workspaceId: number, fn: () => Promise<T> | T): Promise<T> {
+    const previous = this.workspaceLocks.get(workspaceId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = previous.then(() => current);
+    this.workspaceLocks.set(workspaceId, chained);
+
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.workspaceLocks.get(workspaceId) === chained) {
+        this.workspaceLocks.delete(workspaceId);
+      }
+    }
+  }
 
   public async createUser(input: CreateUserRecord): Promise<User> {
     for (const u of this.users.values()) {
@@ -249,8 +315,243 @@ export class InMemoryApiStore implements ApiStore {
       throw new ConflictError('Foreign key violation: referenced row does not exist');
     }
     const runId = this.nextIds.run++;
-    this.runs.set(runId, { ...input });
+    const run: EvalRun = {
+      runId,
+      workspaceId: input.workspaceId,
+      modelId: input.modelId,
+      suiteId: input.suiteId,
+      initiatedBy: input.initiatedBy,
+      status: 'running',
+      finalScore: null,
+      tokensConsumed: 0,
+      avgLatencyMs: null,
+      createdAt: this.now().toISOString(),
+    };
+    this.runs.set(runId, run);
     return { runId };
+  }
+
+  public async startEvalRun(input: StartEvalRunInput): Promise<EvalRun> {
+    if (!Number.isInteger(input.estimatedTokens) || input.estimatedTokens < 0) {
+      throw new ValidationError('estimatedTokens must be a non-negative integer');
+    }
+
+    if (!this.workspaces.has(input.workspaceId)) {
+      throw new NotFoundError(`Workspace ${input.workspaceId} does not exist`);
+    }
+
+    return this.withWorkspaceLock(input.workspaceId, () => {
+      const currentWorkspace = this.workspaces.get(input.workspaceId);
+      if (!currentWorkspace) {
+        throw new NotFoundError(`Workspace ${input.workspaceId} does not exist`);
+      }
+      if (!this.models.has(input.modelId)) {
+        throw new NotFoundError(`Model ${input.modelId} does not exist`);
+      }
+      if (!this.suites.has(input.suiteId)) {
+        throw new NotFoundError(`Benchmark suite ${input.suiteId} does not exist`);
+      }
+
+      const initiator = this.users.get(input.initiatedBy);
+      if (!initiator) {
+        throw new NotFoundError(`User ${input.initiatedBy} does not exist`);
+      }
+      if (initiator.role === 'viewer') {
+        throw new ForbiddenError('Viewer users cannot start evaluation runs');
+      }
+
+      // Mirrors trg_eval_runs_budget_guard: block when tokens_used + requested > monthly_token_budget
+      if (currentWorkspace.tokensUsed + input.estimatedTokens > currentWorkspace.monthlyTokenBudget) {
+        throw new BudgetExceededError(
+          `BUDGET_EXCEEDED: workspace ${currentWorkspace.workspaceId} tokens_used (${currentWorkspace.tokensUsed}) + requested_tokens (${input.estimatedTokens}) exceeds monthly_token_budget (${currentWorkspace.monthlyTokenBudget})`,
+          {
+            details: {
+              workspaceId: currentWorkspace.workspaceId,
+              tokensUsed: currentWorkspace.tokensUsed,
+              requestedTokens: input.estimatedTokens,
+              monthlyTokenBudget: currentWorkspace.monthlyTokenBudget,
+            },
+          },
+        );
+      }
+
+      const run: EvalRun = {
+        runId: this.nextIds.run++,
+        workspaceId: input.workspaceId,
+        modelId: input.modelId,
+        suiteId: input.suiteId,
+        initiatedBy: input.initiatedBy,
+        status: 'running',
+        finalScore: null,
+        tokensConsumed: 0,
+        avgLatencyMs: null,
+        createdAt: this.now().toISOString(),
+      };
+      this.runs.set(run.runId, run);
+      return { ...run };
+    });
+  }
+
+  public async findEvalRunById(runId: number): Promise<EvalRun | null> {
+    const run = this.runs.get(runId);
+    return run ? { ...run } : null;
+  }
+
+  public async listEvalRunsByWorkspace(
+    workspaceId: number,
+    filter?: { status?: EvalRunStatus },
+  ): Promise<EvalRun[]> {
+    return [...this.runs.values()]
+      .filter(
+        (run) =>
+          run.workspaceId === workspaceId &&
+          (filter?.status === undefined || run.status === filter.status),
+      )
+      .map((run) => ({ ...run }))
+      .sort((a, b) => a.runId - b.runId);
+  }
+
+  public async finalizeEvalRun(input: FinalizeEvalRunInput): Promise<FinalizeEvalRunResult> {
+    if (!Number.isFinite(input.finalScore) || input.finalScore < 0 || input.finalScore > 1) {
+      throw new ValidationError('finalScore must be between 0 and 1');
+    }
+    if (!Number.isInteger(input.actualTokensUsed) || input.actualTokensUsed < 0) {
+      throw new ValidationError('actualTokensUsed must be a non-negative integer');
+    }
+    if (!Number.isInteger(input.avgLatencyMs) || input.avgLatencyMs < 0) {
+      throw new ValidationError('avgLatencyMs must be a non-negative integer');
+    }
+
+    const existingRun = this.runs.get(input.runId);
+    if (!existingRun) {
+      throw new NotFoundError(`Eval run ${input.runId} not found`);
+    }
+
+    // Mirrors sp_finalize_eval_run row-level locking on eval_runs + workspaces
+    return this.withWorkspaceLock(existingRun.workspaceId, () => {
+      const run = this.runs.get(input.runId);
+      if (!run) {
+        throw new NotFoundError(`Eval run ${input.runId} not found`);
+      }
+      if (run.status !== 'running') {
+        throw new ConflictError(`Eval run ${input.runId} is already ${run.status}`);
+      }
+
+      const workspace = this.workspaces.get(run.workspaceId);
+      if (!workspace) {
+        throw new NotFoundError(`Workspace ${run.workspaceId} not found`);
+      }
+
+      const oldTokensUsed = workspace.tokensUsed;
+      const newTokensUsed = oldTokensUsed + input.actualTokensUsed;
+
+      if (newTokensUsed > workspace.monthlyTokenBudget) {
+        throw new BudgetExceededError(
+          `BUDGET_EXCEEDED: workspace ${workspace.workspaceId} tokens_used (${oldTokensUsed}) + actual_tokens_used (${input.actualTokensUsed}) exceeds monthly_token_budget (${workspace.monthlyTokenBudget})`,
+          {
+            details: {
+              workspaceId: workspace.workspaceId,
+              runId: run.runId,
+              tokensUsed: oldTokensUsed,
+              actualTokensUsed: input.actualTokensUsed,
+              monthlyTokenBudget: workspace.monthlyTokenBudget,
+            },
+          },
+        );
+      }
+
+      const normalizedScore = roundScore(input.finalScore);
+      run.status = 'completed';
+      run.finalScore = normalizedScore;
+      run.tokensConsumed = input.actualTokensUsed;
+      run.avgLatencyMs = input.avgLatencyMs;
+
+      workspace.tokensUsed = newTokensUsed;
+
+      // Mirrors trg_workspaces_budget_audit on tokens_used updates
+      if (newTokensUsed !== oldTokensUsed) {
+        this.auditLogs.push({
+          auditId: this.nextIds.audit++,
+          workspaceId: workspace.workspaceId,
+          runId: run.runId,
+          oldTokensUsed,
+          newTokensUsed,
+          changedAt: this.now().toISOString(),
+        });
+      }
+
+      return {
+        runId: run.runId,
+        status: 'completed',
+        finalScore: normalizedScore,
+        remainingBudget: workspace.monthlyTokenBudget - newTokensUsed,
+      };
+    });
+  }
+
+  public async markEvalRunFailed(runId: number): Promise<EvalRun> {
+    const run = this.runs.get(runId);
+    if (!run) {
+      throw new NotFoundError(`Eval run ${runId} not found`);
+    }
+    if (run.status !== 'running') {
+      throw new ConflictError(`Eval run ${runId} is already ${run.status}`);
+    }
+    run.status = 'failed';
+    return { ...run };
+  }
+
+  public async listBudgetAuditLogs(workspaceId: number): Promise<BudgetAuditLog[]> {
+    return this.auditLogs
+      .filter((entry) => entry.workspaceId === workspaceId)
+      .map((entry) => ({ ...entry }))
+      .sort((a, b) => a.auditId - b.auditId);
+  }
+
+  public async getSuiteLeaderboard(suiteId: number): Promise<LeaderboardEntry[]> {
+    const totals = new Map<number, { modelName: string; scoreSum: number; runs: number }>();
+
+    for (const run of this.runs.values()) {
+      if (run.suiteId !== suiteId || run.status !== 'completed' || run.finalScore === null) {
+        continue;
+      }
+      const model = this.models.get(run.modelId);
+      if (!model) {
+        continue;
+      }
+      const bucket = totals.get(model.modelId);
+      if (bucket) {
+        bucket.scoreSum += run.finalScore;
+        bucket.runs += 1;
+      } else {
+        totals.set(model.modelId, {
+          modelName: model.name,
+          scoreSum: run.finalScore,
+          runs: 1,
+        });
+      }
+    }
+
+    const entries: LeaderboardEntry[] = [];
+    for (const bucket of totals.values()) {
+      entries.push({
+        modelName: bucket.modelName,
+        avgScore: roundScore(bucket.scoreSum / bucket.runs),
+        runs: bucket.runs,
+      });
+    }
+
+    entries.sort((a, b) => {
+      if (b.avgScore !== a.avgScore) {
+        return b.avgScore - a.avgScore;
+      }
+      if (b.runs !== a.runs) {
+        return b.runs - a.runs;
+      }
+      return a.modelName.localeCompare(b.modelName);
+    });
+
+    return entries;
   }
 
   private assertUniqueModelName(name: string): void {
@@ -264,6 +565,140 @@ export class InMemoryApiStore implements ApiStore {
       if (s.name === name) throw new ConflictError(`Benchmark suite name '${name}' already exists`);
     }
   }
+}
+
+// --- Adapter bridging SqlRepository (PostgreSQL / InMemorySqlRepository) to ApiStore ---
+
+export function createSqlApiStore(sqlRepository: SqlRepository): ApiStore {
+  const adminRepo = sqlRepository.withRole('admin');
+  const knownRunIds = new Set<number>();
+
+  return {
+    createUser: (input) => adminRepo.createUser(input),
+    findUserById: (userId) => adminRepo.findUserById(userId),
+    findUserByLogin: async (usernameOrEmail) => {
+      const byUsername = await adminRepo.findUserByUsername(usernameOrEmail);
+      if (byUsername) return byUsername;
+      return adminRepo.findUserByEmail(usernameOrEmail);
+    },
+
+    createWorkspace: (input) => adminRepo.createWorkspace(input),
+    findWorkspaceById: (workspaceId) => adminRepo.findWorkspaceById(workspaceId),
+    listWorkspaces: async (filter = {}) => {
+      if (filter.ownerId !== undefined) {
+        return adminRepo.listWorkspacesForUser(filter.ownerId);
+      }
+      const users = await adminRepo.listPublicUsers();
+      const perUser = await Promise.all(
+        users.map((u) => adminRepo.listWorkspacesForUser(u.userId)),
+      );
+      return perUser.flat().sort((a, b) => a.workspaceId - b.workspaceId);
+    },
+    updateWorkspace: async () => {
+      throw new UnprocessableEntityError('Workspace update is not supported by this SQL adapter');
+    },
+
+    listModels: () => adminRepo.listModels(),
+    findModelById: (modelId) => adminRepo.findModelById(modelId),
+    createModel: (input) => adminRepo.createModel(input),
+    updateModel: async () => {
+      throw new UnprocessableEntityError('Model update is not supported by this SQL adapter');
+    },
+    deleteModel: async () => {
+      throw new UnprocessableEntityError('Model deletion is not supported by this SQL adapter');
+    },
+
+    listSuites: () => adminRepo.listBenchmarkSuites(),
+    findSuiteById: (suiteId) => adminRepo.findBenchmarkSuiteById(suiteId),
+    createSuite: (input) => adminRepo.createBenchmarkSuite(input),
+    updateSuite: async () => {
+      throw new UnprocessableEntityError('Benchmark suite update is not supported by this SQL adapter');
+    },
+    deleteSuite: async () => {
+      throw new UnprocessableEntityError('Benchmark suite deletion is not supported by this SQL adapter');
+    },
+
+    createEvalRunReference: async (input) => {
+      const run = await adminRepo.startEvalRun({ ...input, estimatedTokens: 0 });
+      knownRunIds.add(run.runId);
+      return { runId: run.runId };
+    },
+
+    startEvalRun: async (input) => {
+      const run = await adminRepo.startEvalRun(input);
+      knownRunIds.add(run.runId);
+      return run;
+    },
+    findEvalRunById: async (runId) => {
+      const run = await adminRepo.findEvalRunById(runId);
+      if (run) knownRunIds.add(run.runId);
+      return run;
+    },
+    listEvalRunsByWorkspace: async (workspaceId, filter) => {
+      if (sqlRepository instanceof InMemorySqlRepository) {
+        let probeId = 1;
+        while (true) {
+          const run = await adminRepo.findEvalRunById(probeId);
+          if (!run) break;
+          knownRunIds.add(run.runId);
+          probeId += 1;
+        }
+      } else {
+        const audits = await adminRepo.listBudgetAuditLogs(workspaceId);
+        for (const entry of audits) {
+          knownRunIds.add(entry.runId);
+        }
+      }
+      const sortedIds = [...knownRunIds].sort((a, b) => a - b);
+      const runs = await Promise.all(sortedIds.map((id) => adminRepo.findEvalRunById(id)));
+      return runs.filter(
+        (run): run is EvalRun =>
+          run !== null &&
+          run.workspaceId === workspaceId &&
+          (filter?.status === undefined || run.status === filter.status),
+      );
+    },
+    finalizeEvalRun: (input) => adminRepo.finalizeEvalRun(input),
+    markEvalRunFailed: (runId) => adminRepo.markEvalRunFailed(runId),
+    listBudgetAuditLogs: (workspaceId) => adminRepo.listBudgetAuditLogs(workspaceId),
+    getSuiteLeaderboard: (suiteId) => adminRepo.getSuiteLeaderboard(suiteId),
+  };
+}
+
+/**
+ * Resolves polyglot SQL + MongoDB repositories from environment variables
+ * (`DATABASE_URL` and `MONGODB_URI`), falling back to deterministic in-memory
+ * repositories when omitted.
+ */
+export async function connectPolyglotRepositories(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{
+  store: ApiStore;
+  traceRepository: TraceRepository;
+  close: () => Promise<void>;
+}> {
+  const closers: Array<() => Promise<void>> = [];
+
+  const store: ApiStore = env.DATABASE_URL
+    ? createSqlApiStore(await createPostgresSqlRepository(env.DATABASE_URL))
+    : new InMemoryApiStore();
+
+  let traceRepository: TraceRepository;
+  if (env.MONGODB_URI) {
+    const mongoConn = await createMongoTraceRepositoryFromUri(env.MONGODB_URI);
+    traceRepository = mongoConn.repository;
+    closers.push(mongoConn.close);
+  } else {
+    traceRepository = new InMemoryTraceRepository();
+  }
+
+  return {
+    store,
+    traceRepository,
+    close: async () => {
+      await Promise.all(closers.map((fn) => fn()));
+    },
+  };
 }
 
 function stripUndefined<T extends object>(obj: T): Partial<T> {
@@ -285,7 +720,9 @@ function assertSuiteChecks(s: SuiteRecordInput): void {
 // --- Application factory ---
 
 export interface CreateAppOptions {
-  store: ApiStore;
+  store?: ApiStore;
+  sqlRepository?: SqlRepository;
+  traceRepository?: TraceRepository;
   /** Signing secret; production reads JWT_SECRET, tests pass a mock secret. */
   jwtSecret: string;
   tokenTtlSeconds?: number;
@@ -294,7 +731,11 @@ export interface CreateAppOptions {
 
 export function createApp(options: CreateAppOptions): Express {
   assertValidJwtSecret(options.jwtSecret);
-  const { store, jwtSecret } = options;
+  const store =
+    options.store ??
+    (options.sqlRepository ? createSqlApiStore(options.sqlRepository) : new InMemoryApiStore());
+  const traceRepository = options.traceRepository ?? new InMemoryTraceRepository();
+  const { jwtSecret } = options;
 
   const app = express();
   app.disable('x-powered-by');
@@ -318,6 +759,22 @@ export function createApp(options: CreateAppOptions): Express {
   api.use('/workspaces', createWorkspacesRouter({ store }));
   api.use('/models', createModelsRouter({ store }));
   api.use('/suites', createSuitesRouter({ store }));
+  api.use(
+    createRunsRouter({
+      store,
+      traceRepository,
+      ...(options.logError !== undefined ? { logError: options.logError } : {}),
+    }),
+  );
+  api.use('/leaderboards', createLeaderboardsRouter({ store }));
+  api.use(
+    '/analytics',
+    createAnalyticsRouter({
+      store,
+      traceRepository,
+      ...(options.logError !== undefined ? { logError: options.logError } : {}),
+    }),
+  );
 
   app.use(API_V1_BASE_PATH, api);
   app.use(notFoundHandler);
