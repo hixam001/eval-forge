@@ -29,3 +29,6 @@ Newest entries last. Items listed here are implemented and take precedence over 
 - [done] Build polyglot evaluation runs, trace logging, finalization, leaderboard, and analytics API (t_10de3ae8, 2026-12-21)
   - Files: src/server/app.ts, src/server/routes/analytics.ts, src/server/routes/leaderboards.ts, src/server/routes/runs.ts, tests/api/runs-traces-analytics.test.ts
   - Verified by the factory: checks passed and reviewed before merge
+- [done] Build polyglot evaluation runs, trace logging, finalization, leaderboard, and analytics API (t_21080892, 2026-12-21)
+  - Files: src/server/app.ts, src/server/routes/analytics.ts, src/server/routes/leaderboards.ts, src/server/routes/runs.ts, tests/api/runs-traces-analytics.test.ts
+  - Verified by the factory: checks passed and reviewed before merge
