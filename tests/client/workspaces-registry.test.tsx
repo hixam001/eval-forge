@@ -399,10 +399,15 @@ describe('authentication redirects and primary navigation', () => {
       '/analytics',
     ]);
 
-    const wsFetch = calls.find(
-      (c) => c.method === 'GET' && c.path === '/api/v1/workspaces',
-    );
-    expect(wsFetch?.headers.get('Authorization')).toBe('Bearer token-admin');
+    // The heading can render before WorkspacesPage issues its fetch, so wait
+    // for API data to land and for the request to be recorded.
+    expect(await screen.findByTestId('workspace-card-1')).toBeInTheDocument();
+    await waitFor(() => {
+      const wsFetch = calls.find(
+        (c) => c.method === 'GET' && c.path === '/api/v1/workspaces',
+      );
+      expect(wsFetch?.headers.get('Authorization')).toBe('Bearer token-admin');
+    });
   });
 
   it('supports account registration on / and redirects authenticated users away from / to /workspaces', async () => {
