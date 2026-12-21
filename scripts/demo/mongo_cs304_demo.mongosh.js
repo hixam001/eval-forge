@@ -68,12 +68,13 @@ print('insertOne ->');
 printjson(insertResult);
 
 // READ: find with projection (only the fields the trace viewer needs)
-print('find({ run_id }, { projection }) ->');
+// (mongosh: the 2nd find() argument IS the projection document)
+print('find({ run_id }, projection) ->');
 printjson(
   db.traces
     .find(
       { run_id: DEMO_RUN_ID },
-      { projection: { _id: 0, run_id: 1, step: 1, status: 1, 'tool_calls.name': 1, 'tool_calls.status': 1 } },
+      { _id: 0, run_id: 1, step: 1, status: 1, 'tool_calls.name': 1, 'tool_calls.status': 1 },
     )
     .toArray(),
 );
@@ -100,7 +101,7 @@ printjson(updateResult);
 printjson(
   db.traces.findOne(
     { _id: insertResult.insertedId },
-    { projection: { _id: 0, status: 1, tokens_used: 1, tool_calls: 1 } },
+    { _id: 0, status: 1, tokens_used: 1, tool_calls: 1 },
   ),
 );
 
@@ -115,7 +116,9 @@ print(`traces after demo: ${db.traces.countDocuments()}`);
 // ---------------------------------------------------------------------------
 banner('2a. Aggregation: $match -> $unwind -> $group -> $facet (tool failures + latency)');
 
-const sampleTrace = db.traces.findOne({}, { projection: { run_id: 1 }, sort: { run_id: 1 } });
+// mongosh: projection is the 2nd find() argument; sort/limit are chained cursor methods.
+const sampleTraceArr = db.traces.find({}, { _id: 0, run_id: 1 }).sort({ run_id: 1 }).limit(1).toArray();
+const sampleTrace = sampleTraceArr.length > 0 ? sampleTraceArr[0] : null;
 const AGG_RUN_ID = sampleTrace ? sampleTrace.run_id : 101;
 print(`Aggregating run_id=${AGG_RUN_ID}`);
 
@@ -348,6 +351,9 @@ summarize(
 
 // --- 3c. Multikey index { 'tool_calls.name': 1 } -----------------------------
 banner("3c. Multikey index { 'tool_calls.name': 1 } — tool-failure analytics");
+// Drop the 3b partial index first: the status = 'failed' predicate would otherwise
+// let the BEFORE plan use it (IXSCAN), so the baseline would not be a real COLLSCAN.
+demoTraces.dropIndex('idx_traces_failed_status_created_at');
 const multikeyQuery = { 'tool_calls.name': 'exec_shell', status: 'failed' };
 const multikeyBefore = summarize('BEFORE (no index)', demoTraces.find(multikeyQuery).explain('executionStats'));
 demoTraces.createIndex({ 'tool_calls.name': 1 }, { name: 'idx_traces_tool_calls_name' });

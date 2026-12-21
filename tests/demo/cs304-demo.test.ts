@@ -270,7 +270,9 @@ describe('scripts/demo/mongo_cs304_demo.mongosh.js rubric coverage', () => {
 
   it('demonstrates CRUD: insertOne, find with projection, updateOne with $push, deleteOne', () => {
     expect(js).toMatch(/\.insertOne\(/);
-    expect(js).toMatch(/\.find\(\s*\{[^)]*\}\s*,\s*\{\s*projection:/);
+    // mongosh takes the projection document directly as the 2nd find() argument.
+    expect(js).toMatch(/\.find\(\s*\{[^)]*\}\s*,\s*\{\s*_id:\s*0\s*,\s*run_id:\s*1/);
+    expect(js).not.toMatch(/\.find(?:One)?\([^;]*\{\s*projection:/);
     expect(js).toMatch(/\.updateOne\([\s\S]*?\$push/);
     expect(js).toMatch(/\.deleteOne\(/);
   });
