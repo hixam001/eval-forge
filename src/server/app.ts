@@ -1,0 +1,326 @@
+import express from 'express';
+import type { Express } from 'express';
+import { API_V1_BASE_PATH } from '../shared/api.js';
+import type {
+  BenchmarkSuite,
+  BenchmarkSuiteCategory,
+  Model,
+  User,
+  Workspace,
+} from '../shared/domain.js';
+import { ConflictError, NotFoundError, ValidationError } from '../shared/errors.js';
+import type { UserRole } from '../shared/roles.js';
+import { assertValidJwtSecret } from './auth/jwt.js';
+import { createAuthenticate } from './middleware/authenticate.js';
+import { errorHandler, notFoundHandler } from './middleware/error-handler.js';
+import { enforceViewerReadOnly } from './middleware/rbac.js';
+import { createAuthRouter } from './routes/auth.js';
+import { createModelsRouter } from './routes/models.js';
+import { createSuitesRouter } from './routes/suites.js';
+import { createWorkspacesRouter } from './routes/workspaces.js';
+
+// --- Data access contract used by the HTTP layer ---
+
+export interface CreateUserRecord {
+  username: string;
+  email: string;
+  passwordHash: string;
+  role: UserRole;
+}
+
+export interface WorkspacePatch {
+  name?: string;
+  monthlyTokenBudget?: number;
+}
+
+export interface ModelRecordInput {
+  name: string;
+  provider: string;
+  quantization: string;
+  costPer1kTokens: number;
+}
+
+export interface SuiteRecordInput {
+  name: string;
+  category: BenchmarkSuiteCategory;
+  taskCount: number;
+}
+
+export interface EvalRunReferenceInput {
+  workspaceId: number;
+  modelId: number;
+  suiteId: number;
+  initiatedBy: number;
+}
+
+/**
+ * Persistence port for the auth, workspace and registry routes. Implementations
+ * must enforce the same constraints as db/sql/01_schema.sql: UNIQUE names,
+ * CHECK (task_count > 0), CHECK (cost_per_1k_tokens >= 0) and foreign keys
+ * (eval_runs -> workspaces/models/benchmark_suites/users, workspaces -> users).
+ */
+export interface ApiStore {
+  createUser(input: CreateUserRecord): Promise<User>;
+  findUserById(userId: number): Promise<User | null>;
+  findUserByLogin(usernameOrEmail: string): Promise<User | null>;
+
+  createWorkspace(input: { name: string; ownerId: number; monthlyTokenBudget: number }): Promise<Workspace>;
+  findWorkspaceById(workspaceId: number): Promise<Workspace | null>;
+  listWorkspaces(filter?: { ownerId?: number }): Promise<Workspace[]>;
+  updateWorkspace(workspaceId: number, patch: WorkspacePatch): Promise<Workspace>;
+
+  listModels(): Promise<Model[]>;
+  findModelById(modelId: number): Promise<Model | null>;
+  createModel(input: ModelRecordInput): Promise<Model>;
+  updateModel(modelId: number, patch: Partial<ModelRecordInput>): Promise<Model>;
+  deleteModel(modelId: number): Promise<void>;
+
+  listSuites(): Promise<BenchmarkSuite[]>;
+  findSuiteById(suiteId: number): Promise<BenchmarkSuite | null>;
+  createSuite(input: SuiteRecordInput): Promise<BenchmarkSuite>;
+  updateSuite(suiteId: number, patch: Partial<SuiteRecordInput>): Promise<BenchmarkSuite>;
+  deleteSuite(suiteId: number): Promise<void>;
+
+  /** Insert an eval_runs row reference (FK-checked). */
+  createEvalRunReference(input: EvalRunReferenceInput): Promise<{ runId: number }>;
+}
+
+// --- In-memory implementation (tests & local dev without PostgreSQL) ---
+
+export class InMemoryApiStore implements ApiStore {
+  private readonly users = new Map<number, User>();
+  private readonly workspaces = new Map<number, Workspace>();
+  private readonly models = new Map<number, Model>();
+  private readonly suites = new Map<number, BenchmarkSuite>();
+  private readonly runs = new Map<number, EvalRunReferenceInput>();
+  private nextIds = { user: 1, workspace: 1, model: 1, suite: 1, run: 1 };
+
+  constructor(private readonly now: () => Date = () => new Date()) {}
+
+  public async createUser(input: CreateUserRecord): Promise<User> {
+    for (const u of this.users.values()) {
+      if (u.username === input.username) throw new ConflictError('Username already exists');
+      if (u.email === input.email) throw new ConflictError('Email already exists');
+    }
+    const user: User = { userId: this.nextIds.user++, ...input, createdAt: this.now().toISOString() };
+    this.users.set(user.userId, user);
+    return { ...user };
+  }
+
+  public async findUserById(userId: number): Promise<User | null> {
+    const u = this.users.get(userId);
+    return u ? { ...u } : null;
+  }
+
+  public async findUserByLogin(usernameOrEmail: string): Promise<User | null> {
+    for (const u of this.users.values()) {
+      if (u.username === usernameOrEmail || u.email === usernameOrEmail) return { ...u };
+    }
+    return null;
+  }
+
+  public async createWorkspace(input: {
+    name: string;
+    ownerId: number;
+    monthlyTokenBudget: number;
+  }): Promise<Workspace> {
+    if (!this.users.has(input.ownerId)) {
+      throw new ConflictError('Foreign key violation: owner user does not exist');
+    }
+    const ws: Workspace = {
+      workspaceId: this.nextIds.workspace++,
+      ...input,
+      tokensUsed: 0,
+      createdAt: this.now().toISOString(),
+    };
+    this.workspaces.set(ws.workspaceId, ws);
+    return { ...ws };
+  }
+
+  public async findWorkspaceById(workspaceId: number): Promise<Workspace | null> {
+    const ws = this.workspaces.get(workspaceId);
+    return ws ? { ...ws } : null;
+  }
+
+  public async listWorkspaces(filter: { ownerId?: number } = {}): Promise<Workspace[]> {
+    return [...this.workspaces.values()]
+      .filter((ws) => filter.ownerId === undefined || ws.ownerId === filter.ownerId)
+      .map((ws) => ({ ...ws }))
+      .sort((a, b) => a.workspaceId - b.workspaceId);
+  }
+
+  public async updateWorkspace(workspaceId: number, patch: WorkspacePatch): Promise<Workspace> {
+    const ws = this.workspaces.get(workspaceId);
+    if (!ws) throw new NotFoundError('Workspace not found');
+    const budget = patch.monthlyTokenBudget ?? ws.monthlyTokenBudget;
+    if (!Number.isInteger(budget) || budget < 0) {
+      throw new ValidationError('monthlyTokenBudget must be a non-negative integer');
+    }
+    // Mirrors the budget trigger: tokens_used may never exceed monthly_token_budget.
+    if (ws.tokensUsed > budget) {
+      throw new ConflictError('monthlyTokenBudget cannot be lower than tokensUsed');
+    }
+    if (patch.name !== undefined) ws.name = patch.name;
+    ws.monthlyTokenBudget = budget;
+    return { ...ws };
+  }
+
+  public async listModels(): Promise<Model[]> {
+    return [...this.models.values()].map((m) => ({ ...m })).sort((a, b) => a.modelId - b.modelId);
+  }
+
+  public async findModelById(modelId: number): Promise<Model | null> {
+    const m = this.models.get(modelId);
+    return m ? { ...m } : null;
+  }
+
+  public async createModel(input: ModelRecordInput): Promise<Model> {
+    assertModelChecks(input);
+    this.assertUniqueModelName(input.name);
+    const model: Model = { modelId: this.nextIds.model++, ...input };
+    this.models.set(model.modelId, model);
+    return { ...model };
+  }
+
+  public async updateModel(modelId: number, patch: Partial<ModelRecordInput>): Promise<Model> {
+    const existing = this.models.get(modelId);
+    if (!existing) throw new NotFoundError('Model not found');
+    const next: Model = { ...existing, ...stripUndefined(patch) };
+    assertModelChecks(next);
+    if (next.name !== existing.name) this.assertUniqueModelName(next.name);
+    this.models.set(modelId, next);
+    return { ...next };
+  }
+
+  public async deleteModel(modelId: number): Promise<void> {
+    if (!this.models.has(modelId)) throw new NotFoundError('Model not found');
+    for (const run of this.runs.values()) {
+      if (run.modelId === modelId) {
+        throw new ConflictError('Model is referenced by existing eval runs');
+      }
+    }
+    this.models.delete(modelId);
+  }
+
+  public async listSuites(): Promise<BenchmarkSuite[]> {
+    return [...this.suites.values()].map((s) => ({ ...s })).sort((a, b) => a.suiteId - b.suiteId);
+  }
+
+  public async findSuiteById(suiteId: number): Promise<BenchmarkSuite | null> {
+    const s = this.suites.get(suiteId);
+    return s ? { ...s } : null;
+  }
+
+  public async createSuite(input: SuiteRecordInput): Promise<BenchmarkSuite> {
+    assertSuiteChecks(input);
+    this.assertUniqueSuiteName(input.name);
+    const suite: BenchmarkSuite = { suiteId: this.nextIds.suite++, ...input };
+    this.suites.set(suite.suiteId, suite);
+    return { ...suite };
+  }
+
+  public async updateSuite(suiteId: number, patch: Partial<SuiteRecordInput>): Promise<BenchmarkSuite> {
+    const existing = this.suites.get(suiteId);
+    if (!existing) throw new NotFoundError('Benchmark suite not found');
+    const next: BenchmarkSuite = { ...existing, ...stripUndefined(patch) };
+    assertSuiteChecks(next);
+    if (next.name !== existing.name) this.assertUniqueSuiteName(next.name);
+    this.suites.set(suiteId, next);
+    return { ...next };
+  }
+
+  public async deleteSuite(suiteId: number): Promise<void> {
+    if (!this.suites.has(suiteId)) throw new NotFoundError('Benchmark suite not found');
+    for (const run of this.runs.values()) {
+      if (run.suiteId === suiteId) {
+        throw new ConflictError('Benchmark suite is referenced by existing eval runs');
+      }
+    }
+    this.suites.delete(suiteId);
+  }
+
+  public async createEvalRunReference(input: EvalRunReferenceInput): Promise<{ runId: number }> {
+    if (
+      !this.workspaces.has(input.workspaceId) ||
+      !this.models.has(input.modelId) ||
+      !this.suites.has(input.suiteId) ||
+      !this.users.has(input.initiatedBy)
+    ) {
+      throw new ConflictError('Foreign key violation: referenced row does not exist');
+    }
+    const runId = this.nextIds.run++;
+    this.runs.set(runId, { ...input });
+    return { runId };
+  }
+
+  private assertUniqueModelName(name: string): void {
+    for (const m of this.models.values()) {
+      if (m.name === name) throw new ConflictError(`Model name '${name}' already exists`);
+    }
+  }
+
+  private assertUniqueSuiteName(name: string): void {
+    for (const s of this.suites.values()) {
+      if (s.name === name) throw new ConflictError(`Benchmark suite name '${name}' already exists`);
+    }
+  }
+}
+
+function stripUndefined<T extends object>(obj: T): Partial<T> {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as Partial<T>;
+}
+
+function assertModelChecks(m: ModelRecordInput): void {
+  if (!Number.isFinite(m.costPer1kTokens) || m.costPer1kTokens < 0) {
+    throw new ValidationError('costPer1kTokens must be a non-negative number');
+  }
+}
+
+function assertSuiteChecks(s: SuiteRecordInput): void {
+  if (!Number.isInteger(s.taskCount) || s.taskCount <= 0) {
+    throw new ValidationError('taskCount must be a positive integer');
+  }
+}
+
+// --- Application factory ---
+
+export interface CreateAppOptions {
+  store: ApiStore;
+  /** Signing secret; production reads JWT_SECRET, tests pass a mock secret. */
+  jwtSecret: string;
+  tokenTtlSeconds?: number;
+  logError?: (err: unknown) => void;
+}
+
+export function createApp(options: CreateAppOptions): Express {
+  assertValidJwtSecret(options.jwtSecret);
+  const { store, jwtSecret } = options;
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '100kb' }));
+
+  const authenticate = createAuthenticate({ store, jwtSecret });
+
+  const api = express.Router();
+  api.use(
+    '/auth',
+    createAuthRouter({
+      store,
+      jwtSecret,
+      authenticate,
+      ...(options.tokenTtlSeconds !== undefined ? { tokenTtlSeconds: options.tokenTtlSeconds } : {}),
+    }),
+  );
+
+  // Everything below requires a valid session; viewers are read-only.
+  api.use(authenticate, enforceViewerReadOnly);
+  api.use('/workspaces', createWorkspacesRouter({ store }));
+  api.use('/models', createModelsRouter({ store }));
+  api.use('/suites', createSuitesRouter({ store }));
+
+  app.use(API_V1_BASE_PATH, api);
+  app.use(notFoundHandler);
+  app.use(errorHandler(options.logError));
+  return app;
+}

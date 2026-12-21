@@ -23,3 +23,6 @@ Newest entries last. Items listed here are implemented and take precedence over 
 - [done] Bootstrap Node/TypeScript toolchain and shared polyglot contracts (t_0642da0b, 2026-12-20)
   - Files: .env.example, .gitignore, eslint.config.js, package-lock.json, package.json, src/shared/api.ts, src/shared/domain.ts, src/shared/errors.ts, src/shared/index.ts, src/shared/repositories.ts, src/shared/roles.ts, src/shared/traces.ts, tests/contracts/dto-validation.test.ts, tests/contracts/errors.test.ts, tests/contracts/trace-mapper.test.ts, tsconfig.json, vitest.config.ts
   - Verified by the factory: checks passed and reviewed before merge
+- [done] Build Express server shell, auth/RBAC middleware, workspaces, and model/suite registry API (t_7565f588, 2026-12-21)
+  - Files: package-lock.json, package.json, src/server/app.ts, src/server/auth/jwt.ts, src/server/auth/password.ts, src/server/index.ts, src/server/middleware/authenticate.ts, src/server/middleware/error-handler.ts, src/server/middleware/rbac.ts, src/server/routes/auth.ts, src/server/routes/models.ts, src/server/routes/suites.ts, src/server/routes/workspaces.ts, tests/api/auth-workspaces-registry.test.ts
+  - Verified by the factory: checks passed and reviewed before merge
