@@ -41,3 +41,6 @@ Newest entries last. Items listed here are implemented and take precedence over 
 - [done] Add CS304 manual SQL/mongosh demo scripts, EXPLAIN benchmarks, and runbook updates (t_9a913421, 2026-12-21)
   - Files: README.md, docs/evalforge_runbook.md, scripts/demo/cs304_verify.cli.ts, scripts/demo/mongo_cs304_demo.mongosh.js, scripts/demo/run_cs304_verification.ts, scripts/demo/sql_cs304_demo.sql, tests/demo/cs304-demo.test.ts
   - Verified by the factory: checks passed and reviewed before merge
+- [done] Wire the API server to PostgreSQL and MongoDB and add first-admin bootstrap (t_4c6c70ea, 2026-12-21)
+  - Files: .env.example, README.md, docs/evalforge_runbook.md, src/server/bootstrap/admin.ts, src/server/bootstrap/catalog.ts, src/server/bootstrap/index.ts, src/server/bootstrap/logger.ts, src/server/index.ts, tests/server/bootstrap.test.ts, tests/server/index.test.ts
+  - Verified by the factory: checks passed and reviewed before merge
