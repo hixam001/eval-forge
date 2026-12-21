@@ -32,3 +32,6 @@ Newest entries last. Items listed here are implemented and take precedence over 
 - [done] Build polyglot evaluation runs, trace logging, finalization, leaderboard, and analytics API (t_21080892, 2026-12-21)
   - Files: src/server/app.ts, src/server/routes/analytics.ts, src/server/routes/leaderboards.ts, src/server/routes/runs.ts, tests/api/runs-traces-analytics.test.ts
   - Verified by the factory: checks passed and reviewed before merge
+- [done] Build React web UI shell, authentication, workspaces, and model/suite catalogs (t_d99544cb, 2026-12-21)
+  - Files: index.html, package-lock.json, package.json, src/client/App.tsx, src/client/api.ts, src/client/auth.tsx, src/client/components/AppLayout.tsx, src/client/components/WorkspaceWidgets.tsx, src/client/index.tsx, src/client/main.tsx, src/client/pages/AuthPage.tsx, src/client/pages/ModelsPage.tsx, src/client/pages/NavigationPlaceholders.tsx, src/client/pages/SuitesPage.tsx, src/client/pages/WorkspaceDetailPage.tsx, src/client/pages/WorkspacesPage.tsx, src/client/styles.css, src/client/tsconfig.json, tests/client/workspaces-registry.test.tsx, vite.config.ts
+  - Verified by the factory: checks passed and reviewed before merge
