@@ -38,3 +38,6 @@ Newest entries last. Items listed here are implemented and take precedence over 
 - [done] Build React web UI for run execution, step trace viewer, leaderboards, and analytics (t_2d6f40eb, 2026-12-21)
   - Files: src/client/App.tsx, src/client/api.ts, src/client/pages/AnalyticsPage.tsx, src/client/pages/LeaderboardsPage.tsx, src/client/pages/NavigationPlaceholders.tsx, src/client/pages/NewRunPage.tsx, src/client/pages/RunTraceDetailPage.tsx, src/client/styles.css, tests/client/runs-analytics.test.tsx
   - Verified by the factory: checks passed and reviewed before merge
+- [done] Add CS304 manual SQL/mongosh demo scripts, EXPLAIN benchmarks, and runbook updates (t_9a913421, 2026-12-21)
+  - Files: README.md, docs/evalforge_runbook.md, scripts/demo/cs304_verify.cli.ts, scripts/demo/mongo_cs304_demo.mongosh.js, scripts/demo/run_cs304_verification.ts, scripts/demo/sql_cs304_demo.sql, tests/demo/cs304-demo.test.ts
+  - Verified by the factory: checks passed and reviewed before merge
