@@ -26,3 +26,9 @@ Newest entries last. Items listed here are implemented and take precedence over 
 - [done] Build Express server shell, auth/RBAC middleware, workspaces, and model/suite registry API (t_7565f588, 2026-12-21)
   - Files: package-lock.json, package.json, src/server/app.ts, src/server/auth/jwt.ts, src/server/auth/password.ts, src/server/index.ts, src/server/middleware/authenticate.ts, src/server/middleware/error-handler.ts, src/server/middleware/rbac.ts, src/server/routes/auth.ts, src/server/routes/models.ts, src/server/routes/suites.ts, src/server/routes/workspaces.ts, tests/api/auth-workspaces-registry.test.ts
   - Verified by the factory: checks passed and reviewed before merge
+- [done] Build polyglot evaluation runs, trace logging, finalization, leaderboard, and analytics API (t_10de3ae8, 2026-12-21)
+  - Files: src/server/app.ts, src/server/routes/analytics.ts, src/server/routes/leaderboards.ts, src/server/routes/runs.ts, tests/api/runs-traces-analytics.test.ts
+  - Verified by the factory: checks passed and reviewed before merge
+- [done] Build polyglot evaluation runs, trace logging, finalization, leaderboard, and analytics API (t_21080892, 2026-12-21)
+  - Files: src/server/app.ts, src/server/routes/analytics.ts, src/server/routes/leaderboards.ts, src/server/routes/runs.ts, tests/api/runs-traces-analytics.test.ts
+  - Verified by the factory: checks passed and reviewed before merge
